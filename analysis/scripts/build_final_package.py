@@ -1,3 +1,4 @@
+"""Assemble frozen evidence; no discovery models, downloads or cohort changes."""
 import sys, json, os, subprocess, platform, io, unittest, csv
 from pathlib import Path
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from src.covariates import PROLIFERATION_GENES, load_frozen
 from src.stage4_scanb import STAGE4_PROLIFERATION
 from src.utils import sha256
 from src.stage2 import clean
+from src.gene_fdr import annotate_tcga_gene_results, export_tcga
 FINAL=ROOT/'outputs/v2/final'
 FIGURES=['Figure1_study_design','Figure2_TCGA_primary_HRD','Figure3_SCANB_replication','Figure4_specificity_and_robustness','Figure5_cross_cohort_evidence']
 TABLES=['Table1_cohorts','Table2_primary_results','Table3_robustness','Table4_external_validation','TableS1_gene_definitions','TableS2_all_models','TableS3_negative_results','TableS4_sample_mapping','TableS5_reproducibility']
@@ -80,7 +82,7 @@ def freeze_and_tests():
     sc=readj('outputs/v2/stage3/single_cell_source.json');check(next(iter(sc['source_stat'])),sc['archive_sha256'],'single_cell_source.json')
     pd.DataFrame(historical).to_csv(FINAL/'historical_hash_validation.csv',index=False)
     if any(r['status']!='passed' for r in historical):raise RuntimeError('Historical frozen hash mismatch; see historical_hash_validation.csv')
-    load_frozen(ROOT)  # Identity consistency
+    load_frozen(ROOT)  # Existing read-only identity/matrix/predictor consistency routine.
     log=io.StringIO();suite=unittest.defaultTestLoader.discover(str(ROOT/'tests'))
     result=unittest.TextTestRunner(stream=log,verbosity=2).run(suite)
     (FINAL/'tests.log').write_text(log.getvalue(),encoding='utf-8')
@@ -90,8 +92,18 @@ def freeze_and_tests():
     if not report['scientific_tests_passed']:raise RuntimeError('Scientific or package test failure')
     return report
 
+def export_gene_tables(directory, candidate, comparators):
+    """Final standalone gene tables, with explicit HC3 and conventional inference."""
+    return export_tcga(directory, candidate, comparators, excel=True)
+
+
 def evidence():
     rows=[]
+    gene_inputs = {
+        name: readc(f'outputs/v2/stage2/{name}.csv').to_dict('records')
+        for name in ('single_gene_results', 'canonical_comparison')
+    }
+    annotate_tcga_gene_results(gene_inputs['single_gene_results'], gene_inputs['canonical_comparison'])
     def add(r,source,i,stage,cohort,kind='secondary/exploratory'):
         endpoint=value(r,'endpoint','outcome',default='HRD_total');model=value(r,'model',default='Cox PH' if endpoint in ['OS','RFS','DRFS'] else 'paired Wilcoxon' if cohort=='GSE176078' else 'summary')
         predictor=value(r,'predictor','gene',default='candidate_mean_z')
@@ -116,6 +128,10 @@ def evidence():
         if cohort in ['TCGA','SCAN-B'] and predictor not in ['candidate_mean_z','candidate_median_z','leave_one_out_score']:claim='CONTEXT_ONLY'
         interpretation='Association detected; scope limited to this model.' if supported else 'No statistical support at the recorded threshold; not proof of no effect.' if status=='estimated' else 'Not estimable: '+str(value(r,'reason',default='unavailable'))
         row=dict(stage=stage,cohort=cohort,population=value(r,'population',default='clinically defined TNBC'),N=value(r,'N',default=103 if cohort=='TCGA' else np.nan),endpoint=endpoint,predictor=predictor,analysis_type=model,beta=beta,effect_measure=measure,effect=effect,ci_low=lo,ci_high=hi,ci_type=ci,p=p,robust_p=robust,adjusted_p=value(r,'primary_holm_p'),fdr=q,r_squared=value(r,'r_squared'),spearman_rho=value(r,'spearman_rho'),events=value(r,'HRD_events','events'),status=status,interpretation=interpretation,primary_secondary=kind,supports_main_claim=claim,limitation=limitation,source_output=source,source_row=i,robust_ci_low=value(r,'hc3_ci_low'),robust_ci_high=value(r,'hc3_ci_high'),robust_adjusted_p=value(r,'primary_hc3_holm_p'),omitted_gene=value(r,'omitted_gene',default=''),AUC=value(r,'AUC_apparent'),seed=value(r,'seed'),iterations=value(r,'iterations'),percentile=value(r,'percentile'))
+        if 'hc3_bh' in r:
+            row.update(conventional_bh=r['conventional_bh'], hc3_bh=r['hc3_bh'],
+                       fdr_family=r['family'], fdr_family_size=r['family_size'],
+                       reporting_p_hc3=robust, reporting_bh_hc3=q)
         if cohort=='GSE25066' and endpoint=='pCR':row['events']=readj('outputs/v2/stage3/stage3_summary.json')['gse25066']['pcr_events']
         rows.append(row)
     specs={
@@ -124,7 +140,8 @@ def evidence():
     for folder,(files,cohort) in specs.items():
         for name in files:
             source=f'outputs/v2/{folder}/{name}.csv'
-            for i,r in enumerate(readc(source).to_dict('records')):add(r,source,i,int(folder[-1]),cohort,'primary' if name in ['primary_hrd_model','scanb_primary_results'] else 'sensitivity' if any(x in name for x in ['adjust','sensitivity','leave_one','permutation','bootstrap','null','proliferation']) else 'secondary/exploratory')
+            records = gene_inputs[name] if folder == 'stage2' and name in gene_inputs else readc(source).to_dict('records')
+            for i,r in enumerate(records):add(r,source,i,int(folder[-1]),cohort,'primary' if name in ['primary_hrd_model','scanb_primary_results'] else 'sensitivity' if any(x in name for x in ['adjust','sensitivity','leave_one','permutation','bootstrap','null','proliferation']) else 'secondary/exploratory')
     for name,cohort in [('metabric_results','METABRIC'),('gse25066_results','GSE25066'),('single_cell_results','GSE176078')]:
         source=f'outputs/v2/stage3/{name}.csv'
         for i,r in enumerate(readc(source).to_dict('records')):add(r,source,i,3,cohort,'external/contextual')
@@ -168,7 +185,7 @@ def cohorts():
 def table(name,df,latex=True):
     df.to_csv(FINAL/'tables'/f'{name}.csv',index=False)
     if latex:
-        # Compact table views
+        # Wide machine tables have a compact reader view in TeX, full fields in CSV.
         cols=[c for c in ['analysis_id','cohort','endpoint','N','effect','ci_low','ci_high','p','robust_p','fdr','status'] if c in df]
         view=df[cols] if len(cols)>2 else df
         (FINAL/'tables'/f'{name}.tex').write_text(view.to_latex(index=False,escape=True,longtable=True,float_format=lambda x:f'{x:.5g}'),encoding='utf-8')
@@ -397,12 +414,12 @@ def manifest(summary,test):
 
 def main():
     for p in [FINAL,FINAL/'figures',FINAL/'tables']:p.mkdir(parents=True,exist_ok=True)
-    print('Validating package',flush=True);test=freeze_and_tests()
+    print('Checking frozen hashes and running existing tests',flush=True);test=freeze_and_tests()
     e,dep=evidence();e.to_csv(FINAL/'master_evidence_table.csv',index=False);ledger=claims(e);ledger.to_csv(FINAL/'claim_ledger.csv',index=False);c=cohorts()
     s2=readj('outputs/v2/stage2/stage2_summary.json');s3=readj('outputs/v2/stage3/stage3_summary.json');s4=readj('outputs/v2/stage4/stage4_summary.json')
     summary=dict(status='assembled',cohort_Ns={'TCGA_clinical':114,'TCGA_RNA':113,'TCGA_HRD':103,'SCANB_supplement':235,'SCANB_matched':225,'METABRIC':258,'GSE25066_clinical':178,'GSE25066_pCR':112,'GSE25066_DRFS':114,'DepMap_curated_TNBC':34,'DepMap_analysis':25,'single_cell_TNBC_units':10,'single_cell_TNBC_pairs':8},candidate_genes=list(CANDIDATE_GENES),TCGA=s2,SCANB=s4,external_primary=e[(e.stage==3)&(e.predictor.isin(['candidate_mean_z','composite'])|e.cohort.isin(['GSE25066','DepMap']))].to_dict('records'),major_limitations=LIMITATIONS,software={n:version(n) for n in ['numpy','pandas','scipy','statsmodels','matplotlib','openpyxl']},random_seeds={'TCGA_matched':20260907,'TCGA_permutation':20260908,'TCGA_bootstrap':20260909,'single_cell_bootstrap':20260908,'SCANB_matched':20260909,'SCANB_permutation':[20260919,20260920],'SCANB_bootstrap':[20260929,20260930]},claim_ledger_counts=ledger.allowed_strength.value_counts().to_dict(),test_results=test,analysis_source='Frozen Stage 1-4 outputs; no new inferential tests')
     savej(FINAL/'final_statistical_summary.json',summary)
-    print(f'Assembling evidence: {len(e)}',flush=True)
+    print(f'Assembling {len(e)} evidence rows, all model tables and figures',flush=True)
     make_tables(e,dep,c,test);figures(e);numbers(e,c);documents(summary,ledger)
     (FINAL/'figures/FIGURE_LEGENDS.md').write_text('''# Figure legends
 
@@ -417,6 +434,6 @@ Figure 4. Top: unadjusted and proliferation-adjusted saved effects with HC3 95% 
 Figure 5. Evidence plot using separate effect measures rather than an inappropriate pooled effect axis. Blue rows have support at the displayed BH q or HC3/conventional P threshold; tan rows do not. CIs are conventional except the donor-paired bootstrap difference. OR/HR are per predictor SD; continuous betas are per original signature unit and retain outcome units. DepMap count is discoveries at adjusted genome-wide FDR<0.05, and the q shown is the minimum genome-wide adjusted q, not a global hypothesis P. GSE25066 is four-gene reduced-platform evidence. Nonsignificance is not equivalence.
 ''',encoding='utf-8')
     manifest(summary,test)
-    print('Package assembled',flush=True)
+    print('Final package assembled; run scripts/validate_final_package.py',flush=True)
 
 if __name__=='__main__':main()

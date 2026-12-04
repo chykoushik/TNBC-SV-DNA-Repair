@@ -1,3 +1,4 @@
+"""SCAN-B identity mapping and streamed compressed expression; no outcome-driven selection."""
 import csv
 import gzip
 import json
@@ -56,7 +57,7 @@ def map_samples(hrd,geo,expression_columns):
         try:key=biological_key(external)
         except ValueError:
             if set(re.findall(r'S\d{6}',external))&hrd_s:raise ValueError('Unresolvable GEO key for a cohort biological S identifier: '+external)
-            continue  # Missing cohort identifiers
+            continue  # Two swap.corrected GEO records outside this cohort lack m.
         pool[key].append((r,prop,external,title))
     for r in hrd.itertuples():
         key=biological_key(r.RBA)
@@ -97,6 +98,7 @@ def read_supplement(path):
     return data
 
 def stream_expression(path,columns,wanted=None,collect_moments=False):
+    """Read ~256 genes at a time and only matched F columns; never decompress to disk."""
     rows=[];moments=[];seen=set();kept=set(wanted or [])
     with gzip.open(path,'rt',encoding='utf-8') as f:header=next(csv.reader(f))
     first=header[0] or 'Unnamed: 0'
@@ -116,6 +118,7 @@ def stream_expression(path,columns,wanted=None,collect_moments=False):
     return expression,stats
 
 def construct_predictors(expression,genes=CANDIDATE_GENES):
+    """No HRD input. No substitutions; incomplete fixed primary signature is blocked."""
     if tuple(genes)!=tuple(CANDIDATE_GENES):raise ValueError('Candidate gene set is frozen')
     available=[g for g in genes if g in expression.index]
     missing=[g for g in genes if g not in expression.index]
@@ -158,19 +161,21 @@ def sample_null_sets(neighbors,n=5000,seed=SEED):
         sets.append(selected)
     return sets
 
-def prepare(root):
-    dest=root/'outputs/v2/stage4';dest.mkdir(parents=True,exist_ok=True)
-    paths=[root/'data'/n for n in ['13058_2026_2325_MOESM2_ESM.xlsx','13058_2026_2325_MOESM3_ESM.xlsx','GSE96058_gene_expression.csv.gz','GSE96058_family.soft.gz']]
+def prepare(root, *, run_paths=None):
+    dest = root/'outputs/v2/stage4' if run_paths is None else run_paths.cache_root/'scanb'
+    dest.mkdir(parents=True, exist_ok=True)
+    paths = [root/'data'/n for n in ['13058_2026_2325_MOESM2_ESM.xlsx','13058_2026_2325_MOESM3_ESM.xlsx','GSE96058_gene_expression.csv.gz','GSE96058_family.soft.gz']] if run_paths is None else [run_paths.inputs[key] for key in ('scanb_hrd', 'scanb_supplement', 'scanb_expression', 'scanb_soft')]
     stamp={str(p):{'size':p.stat().st_size,'mtime_ns':p.stat().st_mtime_ns} for p in paths}
     cache=dest/'preparation_manifest.json'
     if cache.exists() and json.loads(cache.read_text())['input_stat']==stamp:
-        print('Using validated cache',flush=True);return
-    geo,processing=parse_soft(paths[3]);cached=root/'scanb_geo_samples.json'
+        print('Using input-validated Stage 4 preparation cache',flush=True);return
+    geo,processing=parse_soft(paths[3]);cached=root/'scanb_geo_samples.json' if run_paths is None else run_paths.inputs['scanb_geo_cache']
     if cached.exists():
         previous=json.loads(cached.read_text())
         key=lambda r:(r['sample'],r['title'],properties(r).get('scan-b external id'))
         if sorted(map(key,previous))!=sorted(map(key,geo)):raise ValueError('Existing GEO JSON disagrees with authoritative local SOFT identity')
-    else:cached.write_text(json.dumps(geo,indent=2))
+    else:
+        (dest/'scanb_geo_samples.json' if run_paths is not None else cached).write_text(json.dumps(geo,indent=2))
     if not any('0.1 FPKM' in s and 'log2' in s for s in processing):raise ValueError('Expression transformation not confirmed in local GEO metadata')
     hrd=read_supplement(paths[0])
     with gzip.open(paths[2],'rt') as f:columns=next(csv.reader(f))[1:]
@@ -184,7 +189,7 @@ def prepare(root):
     require_unambiguous(mapping)
     joined=hrd.merge(matched[['PD_ID','F_expression_column','GEO_accession','GEO_external_ID','age']],on='PD_ID',how='inner',validate='one_to_one').sort_values('PD_ID').reset_index(drop=True)
     cols=joined.F_expression_column.tolist();wanted=set(CANDIDATE_GENES)|set(COMPARISON_GENES)|set(STAGE4_PROLIFERATION)|set(PREVIOUS_PROLIFERATION)
-    print(f'Streaming expression: {len(wanted)}/{len(cols)}',flush=True)
+    print(f'Streaming compressed expression moments and {len(wanted)} requested genes for {len(cols)} mapped patients',flush=True)
     expression,moments=stream_expression(paths[2],cols,wanted,True)
     predictors,z,params=construct_predictors(expression)
     joined=joined.merge(predictors.rename_axis('F_expression_column').reset_index(),on='F_expression_column',validate='one_to_one')
@@ -196,7 +201,7 @@ def prepare(root):
     if params['candidate_missing']:raise ValueError('Missing frozen genes; complete primary signature cannot be constructed: '+','.join(params['candidate_missing']))
     neighbors,distances,pool_n=null_neighborhoods(moments)
     union=sorted(set(x for v in neighbors.values() for x in v))
-    print(f'Streaming genes: {len(union)}',flush=True)
+    print(f'Streaming {len(union)} null-neighborhood genes (not a full decompressed expression matrix)',flush=True)
     null_expression,_=stream_expression(paths[2],cols,union,False)
     null_expression.to_csv(dest/'scanb_null_neighborhood_expression.tsv.gz',sep='\t',compression='gzip',index_label='gene')
     (dest/'scanb_null_neighborhoods.json').write_text(json.dumps({'neighbors':neighbors,'distances':distances,'eligible_pool_n':pool_n},indent=2))
@@ -204,7 +209,7 @@ def prepare(root):
               'null_loaded_gene_n':len(union),'eligible_pool_n':pool_n,'expression_transform':'already log2(FPKM+0.1); identity used',
               'supplement3_use':'Inspected; gene lists/DEG results, no additional patient-level covariates; excluded from predictor selection'}
     cache.write_text(json.dumps(manifest,indent=2))
-    print('Expression preparation complete',flush=True)
+    print('Stage 4 expression preparation complete',flush=True)
 
 if __name__=='__main__':
     from .config import PROJECT_ROOT

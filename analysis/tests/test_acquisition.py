@@ -36,7 +36,7 @@ class AcquisitionTests(unittest.TestCase):
         self.assertFalse(verify(self.root)['passed'])
     def test_never_overwrite(self):
         self.call()
-        with self.assertRaises(FileExistsError):self.call()
+        self.assertEqual(self.call()['status'], 'skipped')
         self.assertEqual((self.root/'data/external/synthetic/data.csv').read_bytes(),self.data)
     def test_resume(self):
         self.partial()

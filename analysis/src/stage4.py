@@ -1,3 +1,4 @@
+"""Independent SCAN-B WGS-HRD replication. Run: python -m src.stage4."""
 import json
 import warnings
 from importlib.metadata import version
@@ -36,8 +37,11 @@ def annotate_auc(result,model,data,outcome):
         result['AUC_note']='Apparent in-sample discrimination, not held-out performance'
     return result
 
-def run():
-    root=PROJECT_ROOT;dest=root/'outputs/v2/stage4';dest.mkdir(parents=True,exist_ok=True)
+def run(paths=None):
+    root = PROJECT_ROOT if paths is None else paths.project_root
+    dest = root/'outputs/v2/stage4' if paths is None else paths.output_root/'tables/scanb'
+    cache = dest if paths is None else paths.cache_root/'scanb'
+    dest.mkdir(parents=True, exist_ok=True)
     protected=[root/'outputs/v2/cohort/tcga_tnbc_patients.csv',root/'outputs/v2/predictors/candidate_signature.csv',root/'outputs/v2/stage2/primary_hrd_model.csv',root/'src/config.py']
     frozen={str(p):sha256(p) for p in protected}
     protocol={'primary_endpoints':PRIMARY,'primary_predictor':'candidate_mean_z','primary_family_adjustment':'Holm, two co-primary endpoints',
@@ -46,9 +50,9 @@ def run():
               'candidate_genes':CANDIDATE_GENES,'outlier_exclusion_sensitivity':'Cook distance >4/N; primary unchanged',
               'classification_rule':'STRONG: both positive primary Holm/HC3-Holm<.05, proliferation-HC3<.05, matched-null/permutation<.05 and positive significant LOO/Cook sensitivities; MODERATE: some primary evidence with incomplete robustness; WEAK: no supported primary signal or both specificity controls fail; FAILED: scientific/data block'}
     (dest/'scanb_protocol.json').write_text(json.dumps(protocol,indent=2))
-    prepare(root)
-    data=pd.read_csv(dest/'scanb_analysis_cohort.csv')
-    params=json.loads((dest/'scanb_standardization.json').read_text())
+    prepare(root, run_paths=paths)
+    data=pd.read_csv(cache/'scanb_analysis_cohort.csv')
+    params=json.loads((cache/'scanb_standardization.json').read_text())
     if data.candidate_mean_z.isna().any():raise ValueError('Incomplete primary signature: stop rather than substitute genes')
     primary=[];primary_models={};diagnostics=[];adjusted=[];secondary=[];sensitivity=[];logo=[];canonical=[]
     for outcome in PRIMARY:
@@ -96,10 +100,10 @@ def run():
     pd.DataFrame(logo).to_csv(dest/'scanb_leave_one_gene_out.csv',index=False)
     pd.DataFrame(canonical).to_csv(dest/'scanb_canonical_results.csv',index=False)
     pd.DataFrame(diagnostics).to_csv(dest/'scanb_diagnostics.csv',index=False)
-    # Shared reference parameters
-    neighbors=json.loads((dest/'scanb_null_neighborhoods.json').read_text())
+    # Same matched neighborhoods and fixed reference z-scores for both endpoints.
+    neighbors=json.loads((cache/'scanb_null_neighborhoods.json').read_text())
     sets=sample_null_sets(neighbors['neighbors'],5000,SEED)
-    null_expression=pd.read_csv(dest/'scanb_null_neighborhood_expression.tsv.gz',sep='\t',index_col=0)
+    null_expression=pd.read_csv(cache/'scanb_null_neighborhood_expression.tsv.gz',sep='\t',index_col=0)
     z=null_expression.sub(null_expression.mean(axis=1),axis=0).div(null_expression.std(axis=1,ddof=0),axis=0)
     null_scores=np.array([z.loc[genes,data.F_expression_column].mean(axis=0).to_numpy() for genes in sets])
     null_results=[];null_summaries=[];perms=[];boots=[]
@@ -120,7 +124,7 @@ def run():
                                    empirical_p=float((1+(ns>=abs(observed)).sum())/5001),percentile=float(100*(ns<abs(observed)).mean()),eligible_pool_n=neighbors['eligible_pool_n']))
     pd.DataFrame(perms).to_csv(dest/'scanb_permutation_results.csv',index=False);pd.DataFrame(boots).to_csv(dest/'scanb_bootstrap_results.csv',index=False)
     pd.DataFrame(null_results).to_csv(dest/'scanb_null_signature_results.csv',index=False);pd.DataFrame(null_summaries).to_csv(dest/'scanb_null_signature_summary.csv',index=False)
-    # Fixed replication criteria
+    # Evaluate fixed criteria without selecting predictors or retuning the gene set.
     primary_ok=all(r['beta']>0 and r['primary_holm_p']<.05 and r['primary_hc3_holm_p']<.05 for r in primary)
     pa=[r for r in adjusted if r['model']=='proliferation']
     robust=all(r['beta']>0 and r['hc3_p']<.05 for r in pa)
@@ -129,7 +133,7 @@ def run():
     cook_ok=all(r['beta']>0 and r['hc3_p']<.05 for r in sensitivity if r['model']=='Exclude Cook distance >4/N')
     classification='STRONG' if primary_ok and robust and null_ok and loo_ok and cook_ok else 'MODERATE' if any(r['beta']>0 and r['primary_hc3_holm_p']<.05 for r in primary) else 'WEAK'
     if not robust and not any(r['empirical_p']<.05 for r in null_summaries):classification='WEAK'
-    summary={'status':'completed','classification':classification,'mapping':{k:v for k,v in json.loads((dest/'scanb_mapping_audit.json').read_text()).items() if k!='source_processing'},
+    summary={'status':'completed','classification':classification,'mapping':{k:v for k,v in json.loads((cache/'scanb_mapping_audit.json').read_text()).items() if k!='source_processing'},
              'available_candidate_genes':params['candidate_available'],'missing_candidate_genes':params['candidate_missing'],
              'primary':primary,'proliferation_adjusted':pa,'permutation':perms,'bootstrap':boots,'matched_random':null_summaries,
              'leave_one_out_all_positive':all(r['beta']>0 for r in logo),'leave_one_out_all_hc3_significant':loo_ok,
@@ -139,8 +143,10 @@ def run():
              'blockers':[],'limitations':['10 unmatchable S/m records retained as exclusions','Patient-level BRCA alteration and purity unavailable in supplied tables','Endpoints share genomic features and are not statistically independent','Random pool includes expressed gene symbols without a verified protein-coding annotation filter','Logistic AUC is apparent, not held-out'],
              'frozen_previous_input_hashes':frozen,'packages':{n:version(n) for n in ['numpy','pandas','scipy','statsmodels','matplotlib','openpyxl']}}
     (dest/'stage4_summary.json').write_text(json.dumps(clean(summary),indent=2,allow_nan=False))
-    diagnostic_figures(dest,data,primary_models,primary)
-    methods(root,summary,params,primary,secondary,adjusted,sensitivity,logo)
+    figures = dest if paths is None else paths.output_root/'figures/scanb'
+    figures.mkdir(parents=True, exist_ok=True)
+    diagnostic_figures(figures,data,primary_models,primary)
+    methods(root,summary,params,primary,secondary,adjusted,sensitivity,logo, cache=cache, docs=None if paths is None else paths.output_root/'validation/technical_docs')
     for path,digest in frozen.items():
         if sha256(path)!=digest:raise RuntimeError('Previously frozen data/code changed')
     print(json.dumps(clean({k:summary[k] for k in ['classification','mapping','primary','proliferation_adjusted','permutation','matched_random','bootstrap']}),indent=2))
@@ -160,8 +166,11 @@ def diagnostic_figures(dest,data,models,results):
         sm.qqplot(model.resid,fit=True,line='45',ax=axes[2]);fig.tight_layout()
         fig.savefig(dest/(outcome+'_diagnostics.pdf'));fig.savefig(dest/(outcome+'_diagnostics.png'),dpi=300);plt.close(fig)
 
-def methods(root,s,params,primary,secondary,adjusted,sensitivity,logo):
-    dest=root/'outputs/v2/stage4';m=s['mapping'];pre=json.loads((dest/'preparation_manifest.json').read_text())
+def methods(root,s,params,primary,secondary,adjusted,sensitivity,logo, *, cache=None, docs=None):
+    cache = root/'outputs/v2/stage4' if cache is None else cache
+    docs = root/'docs' if docs is None else docs
+    docs.mkdir(parents=True, exist_ok=True)
+    m=s['mapping'];pre=json.loads((cache/'preparation_manifest.json').read_text())
     text=f'''# V2 Stage 4: independent SCAN-B WGS-HRD replication
 
 Implemented and run with `python -m src.stage4`. Classification: **{s['classification']}**. No manuscript changes, dataset downloads, original data edits, pathway enrichment or drug analyses occurred. Previous Stage 1/2 data and the frozen candidate configuration are hash-checked unchanged.
@@ -226,7 +235,7 @@ Report Breusch–Pagan heteroscedasticity, Shapiro residual normality, quadratic
     text+='\nAll estimates and canonical Ns are in the named CSVs. Unavailable adjustments retain missing estimates; they are not negative findings. The summary JSON includes every primary, proliferation-adjusted, permutation, matched-null and bootstrap result.\n'
     text+=f"\n**Overall: {s['classification']}**. STRONG requires both positive primary Holm and HC3-Holm P<0.05, positive proliferation-HC3 associations, both null/permutation P<0.05, and positive significant leave-one-out/Cook sensitivities. MODERATE denotes some primary replication with incomplete robustness; WEAK denotes absent primary support or failures of both specificity controls; FAILED denotes a genuine mapping/data/scientific block. This internal rule does not confer clinical validity or causality. Available BRCA/purity adjustment is limited, and HRD scars reflect genomic history rather than necessarily current repair capacity.\n"
     text+='\nExact inputs are the four specified local data files plus GEO JSON validated against SOFT. Input SHA256 values and retained-cache dimensions are in preparation_manifest.json. No original compressed input was extracted or modified. Tests: `python -m unittest discover -s tests -p test_stage4.py -v`.\n'
-    (root/'docs/V2_METHODS_STAGE4.md').write_text(text,encoding='utf-8')
+    (docs/'V2_METHODS_STAGE4.md').write_text(text,encoding='utf-8')
 
 if __name__=='__main__':
     try:run()

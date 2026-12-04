@@ -1,9 +1,10 @@
+"""Stream the local sparse archive into donor/sample-by-class pseudobulk."""
 import itertools
 import json
 import tarfile
 import numpy as np
 import pandas as pd
-from scipy.stats import wilcoxon
+from scipy.stats import rankdata
 from .config import PROJECT_ROOT,CANDIDATE_GENES
 from .statistics import bh
 from .utils import sha256
@@ -21,11 +22,12 @@ def accumulate_triplets(triples,cell_group,gene_lookup,totals,sums):
     packed=selected[keep]*len(totals)+groups[keep]
     sums+=np.bincount(packed,weights=values[keep],minlength=sums.size).reshape(sums.shape)
 
-def pseudobulk(root=PROJECT_ROOT):
-    original=root.parent.parent
-    source=original/'dataset/GSE176078_Wu_etal_2021_BRCA_scRNASeq.tar.gz'
-    loose=original/'results/sc_extracted/Wu_etal_2021_BRCA_scRNASeq'
-    dest=root/'outputs/v2/stage3';dest.mkdir(parents=True,exist_ok=True)
+def pseudobulk(root=PROJECT_ROOT, *, source=None, loose=None, dest=None):
+    original = root.parent.parent
+    source = original/'dataset/GSE176078_Wu_etal_2021_BRCA_scRNASeq.tar.gz' if source is None else source
+    loose = original/'results/sc_extracted/Wu_etal_2021_BRCA_scRNASeq' if loose is None else loose
+    dest = root/'outputs/v2/stage3' if dest is None else dest
+    dest.mkdir(parents=True, exist_ok=True)
     cache=dest/'single_cell_pseudobulk_counts.csv';manifest=dest/'single_cell_source.json'
     stamp={str(p):{'size':p.stat().st_size,'mtime_ns':p.stat().st_mtime_ns} for p in [source,loose/'metadata.csv',loose/'count_matrix_barcodes.tsv',loose/'count_matrix_genes.tsv']}
     if cache.exists() and manifest.exists() and json.loads(manifest.read_text())['source_stat']==stamp:
@@ -77,24 +79,49 @@ def pseudobulk(root=PROJECT_ROOT):
                                     'grouping':'Exact orig.ident units; suffixes retained; barcode prefix checked','archive_member':member.name},indent=2))
     return result
 
+def signed_rank_p(differences, seed):
+    # Round to remove machine-precision noise in nominal ties.
+    values = np.round(np.asarray(differences, dtype=float), 12)
+    values = values[values != 0]
+    if not len(values):
+        return 1.0, 'all_zero'
+    ranks = rankdata(abs(values), method='average')
+    observed = abs(np.sign(values) @ ranks)
+    if len(values) <= 16:
+        signed = np.array([0.0])
+        for rank in ranks:
+            signed = np.concatenate((signed-rank, signed+rank))
+        return float(np.mean(abs(signed) >= observed)), 'exact_sign_permutation'
+    draws = 99_999
+    rng = np.random.default_rng(seed)
+    signs = rng.integers(0, 2, (draws, len(values)), dtype=np.int8)*2-1
+    extreme = (abs(signs @ ranks) >= observed).sum()
+    return float((extreme+1)/(draws+1)), 'monte_carlo_sign_permutation'
+
+
 def paired_result(differences,label,gene='composite',population='TNBC',seed=20260908):
     d=np.asarray(differences,dtype=float);d=d[np.isfinite(d)]
     r=dict(component='single_cell',population=population,endpoint=label,gene=gene,N=len(d),effect=np.nan,ci_low=np.nan,ci_high=np.nan,p=np.nan,status='unavailable',reason='fewer than 5 paired donor/sample units')
     if len(d)<5:return r
     rng=np.random.default_rng(seed);boot=np.mean(d[rng.integers(0,len(d),size=(2000,len(d)))],axis=1)
+    p, method = signed_rank_p(d, seed)
     r.update(effect=float(d.mean()),ci_low=float(np.quantile(boot,.025)),ci_high=float(np.quantile(boot,.975)),
-             p=float(wilcoxon(d,alternative='two-sided',method='auto').pvalue) if np.any(d!=0) else 1.,status='estimated',reason='')
+             p=p,p_method=method,status='estimated',reason='')
     return r
 
-def analyze(root=PROJECT_ROOT):
-    raw=pseudobulk(root);dest=root/'outputs/v2/stage3'
+def analyze(root=PROJECT_ROOT, *, source=None, loose=None, dest=None, raw=None):
+    dest = root/'outputs/v2/stage3' if dest is None else dest
+    loose = root.parent.parent/'results/sc_extracted/Wu_etal_2021_BRCA_scRNASeq' if loose is None else loose
+    dest.mkdir(parents=True, exist_ok=True)
+    if raw is None:
+        raw = pseudobulk(root, source=source, loose=loose, dest=dest)
     totals=[]
     for donor,sub in raw.groupby('donor_sample_id'):
         nm=sub[sub.cell_class!='malignant_epithelial'];r=nm[['n_cells','library_counts',*CANDIDATE_GENES]].sum().to_dict()
         r.update(donor_sample_id=donor,cell_class='nonmalignant_combined',subtype=sub.subtype.iloc[0]);totals.append(r)
     frame=pd.concat([raw,pd.DataFrame(totals)],ignore_index=True)
-    # Library count consistency
-    metadata=pd.read_csv(root.parent.parent/'results/sc_extracted/Wu_etal_2021_BRCA_scRNASeq/metadata.csv')
+    # Independent bookkeeping check against source per-cell RNA library counts.
+    metadata=pd.read_csv(loose/'metadata.csv')
     metadata['cell_class']=metadata.celltype_major.map(CLASS_MAP)
     expected=metadata.groupby(['orig.ident','cell_class']).nCount_RNA.sum()
     actual=raw.set_index(['donor_sample_id','cell_class']).library_counts

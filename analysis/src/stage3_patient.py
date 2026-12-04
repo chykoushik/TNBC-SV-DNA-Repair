@@ -1,3 +1,4 @@
+"""Independent patient validation with fixed genes and clinical receptor definitions."""
 import csv
 import gzip
 import warnings
@@ -10,6 +11,7 @@ from .covariates import PROLIFERATION_GENES
 from .statistics import fit_model,bh
 
 def gene_mean(frame):
+    """All rows for the same reported symbol get an equal-weight mean; no ranking."""
     return frame.groupby('Hugo_Symbol',sort=True).mean(numeric_only=True)
 
 def signature(expression,genes):
@@ -39,9 +41,14 @@ def cox(data,time,event,predictor='candidate_perSD',label='OS',covariates=()):
     except (ValueError,np.linalg.LinAlgError) as exc:r['reason']=str(exc)
     return r
 
-def metabric(root=PROJECT_ROOT):
-    original=root.parent.parent;folder=original/'results/metabric_extracted/brca_metabric';dest=root/'outputs/v2/stage3'
-    clinical=pd.read_csv(original/'dataset/brca_metabric_clinical_data.tsv',sep='\t')
+def metabric(root=PROJECT_ROOT, *, paths=None):
+    original = root.parent.parent
+    folder = original/'results/metabric_extracted/brca_metabric'
+    dest = root/'outputs/v2/stage3' if paths is None else paths.output_root/'tables/metabric'
+    if paths is not None:
+        dest.mkdir(parents=True, exist_ok=True)
+    clinical_path = original/'dataset/brca_metabric_clinical_data.tsv' if paths is None else paths.inputs['metabric_clinical']
+    clinical = pd.read_csv(clinical_path, sep='\t')
     normalize=lambda s:s.astype(str).str.strip().str.lower().replace({'positve':'positive'})
     er=normalize(clinical['ER status measured by IHC']);reported=normalize(clinical['ER Status'])
     pr=normalize(clinical['PR Status']);her2=normalize(clinical['HER2 Status'])
@@ -50,7 +57,7 @@ def metabric(root=PROJECT_ROOT):
     clinical[['Patient ID','Sample ID','ER status measured by IHC','ER Status','PR Status','HER2 Status','clinical_TNBC']].to_csv(dest/'metabric_cohort_decisions.csv',index=False)
     cohort=clinical.loc[strict].copy().sort_values(['Patient ID','Sample ID'])
     if cohort['Patient ID'].duplicated().any():raise ValueError('METABRIC duplicate patients need source/QC adjudication')
-    epath=folder/'data_mrna_illumina_microarray.txt'
+    epath = folder/'data_mrna_illumina_microarray.txt' if paths is None else paths.inputs['metabric_expression']
     header=pd.read_csv(epath,sep='\t',nrows=0)
     samples=sorted(set(cohort['Sample ID'])&set(header.columns))
     e=pd.read_csv(epath,sep='\t',usecols=['Hugo_Symbol',*samples])
@@ -61,9 +68,11 @@ def metabric(root=PROJECT_ROOT):
     prolif,_,pmissing=signature(expression,PROLIFERATION_GENES);cohort['proliferation']=cohort['Sample ID'].map(prolif)
     for g in CANDIDATE_GENES:
         if g in expression.index:cohort[g+'_z']=cohort['Sample ID'].map((expression.loc[g]-expression.loc[g].mean())/expression.loc[g].std(ddof=0))
-    cpath=folder/'data_cna.txt';chead=pd.read_csv(cpath,sep='\t',nrows=0);cn_samples=sorted(set(samples)&set(chead.columns))
+    cpath = folder/'data_cna.txt' if paths is None else paths.inputs['metabric_cna']
+    chead=pd.read_csv(cpath,sep='\t',nrows=0);cn_samples=sorted(set(samples)&set(chead.columns))
     cna=pd.read_csv(cpath,sep='\t',usecols=['Hugo_Symbol',*cn_samples])
-    # Equal gene contributions
+    # Independent DNA assay. Each unique assayed gene gets one equal contribution,
+    # not a chromosome-length weight and not a candidate-gene-defined endpoint.
     dna=cna[['Hugo_Symbol',*cn_samples]].groupby('Hugo_Symbol',sort=True).median(numeric_only=True)
     valid=dna.notna();altered=(dna.abs()>=1)&valid
     fraction=altered.sum()/valid.sum();cohort['altered_gene_fraction']=cohort['Sample ID'].map(fraction)
@@ -115,14 +124,19 @@ def geo_metadata(path):
     if platforms!={'GPL96'}:raise ValueError('GSE25066 platform is not exclusively GPL96')
     return pd.DataFrame(fields)
 
-def gse25066(root=PROJECT_ROOT):
-    source=root.parent.parent/'dataset/GSE25066_series_matrix.txt.gz';dest=root/'outputs/v2/stage3'
+def gse25066(root=PROJECT_ROOT, *, source=None, dest=None):
+    legacy_source = source is None
+    source = root.parent.parent/'dataset/GSE25066_series_matrix.txt.gz' if legacy_source else source
+    dest = root/'outputs/v2/stage3' if dest is None else dest
+    dest.mkdir(parents=True, exist_ok=True)
     metadata=geo_metadata(source)
     mask=(metadata.er_status_ihc=='N')&(metadata.pr_status_ihc=='N')&(metadata.her2_status=='N')
     cohort=metadata.loc[mask].copy();cohort['pCR']=cohort.pathologic_response_pcr_rd.map({'pCR':1,'RD':0})
     cohort['DRFS_years']=pd.to_numeric(cohort.drfs_even_time_years,errors='coerce')
     cohort['DRFS_event']=pd.to_numeric(cohort.drfs_1_event_0_censored,errors='coerce')
-    paths=[root/'data/external/gpl96/GPL96.annot.gz',root.parent.parent/'dataset/GPL96.annot.gz']
+    paths = [root/'data/external/gpl96/GPL96.annot.gz']
+    if legacy_source:
+        paths.append(root.parent.parent/'dataset/GPL96.annot.gz')
     annotation=next((p for p in paths if p.exists()),None)
     summary=dict(clinical_tnbc_n=len(cohort),pcr_observed_n=int(cohort.pCR.notna().sum()),pcr_events=int(cohort.pCR.sum()),platform='GPL96',
                  genes_available=[],genes_missing=[],gene_availability_status='unassessable without authoritative GPL96 annotation',annotation_missing=annotation is None)
@@ -138,7 +152,7 @@ def gse25066(root=PROJECT_ROOT):
             mapping=pd.read_csv(f,sep='\t',names=line.rstrip().split('\t'),comment='!')
         symbol_col='Gene symbol'
         if symbol_col not in mapping:raise ValueError('GPL96 gene symbol column missing')
-        # Unambiguous probe annotations
+        # Only unambiguous one-symbol probe annotations; all represented candidate probes retained.
         mapping=mapping[mapping[symbol_col].isin(CANDIDATE_GENES)].copy()
         lookup=dict(zip(mapping.ID.astype(str),mapping[symbol_col]))
         with gzip.open(source,'rt') as f:

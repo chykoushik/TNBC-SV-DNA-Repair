@@ -1,3 +1,8 @@
+"""Functional validation for Stage 3 using local DepMap resources only.
+
+No data are downloaded here. TNBC eligibility is based only on curated non-expression
+metadata. ESR1/PGR/ERBB2 expression is never used to define TNBC.
+"""
 import json
 import re
 from pathlib import Path
@@ -71,6 +76,11 @@ def resource_status(root=PROJECT_ROOT):
 
 
 def _row_id_to_model_ids(root, row_ids):
+    """Resolve expression/effect row identifiers without guessing.
+
+    Current DepMap matrices normally use ACH ModelIDs directly. If a future matrix
+    uses PR ProfileIDs, map only through the official default/profile tables.
+    """
     ids = pd.Series(row_ids, dtype="string")
     if ids.str.startswith("ACH-").mean() > 0.9:
         return ids.astype(str)
@@ -97,7 +107,7 @@ def _curated_model_sets(model):
     ]
     joined = model[text_cols].fillna("").astype(str).agg(" | ".join, axis=1)
     breast = joined.str.contains(r"breast|mammary", case=False, regex=True, na=False)
-    # Curated TNBC metadata
+    # TNBC is accepted only when curated metadata literally records TNBC/triple-negative.
     tnbc = breast & joined.str.contains(r"\btnbc\b|triple[ -]?negative", case=False, regex=True, na=False)
     return model.loc[breast, "ModelID"].astype(str).tolist(), model.loc[tnbc, "ModelID"].astype(str).tolist(), text_cols
 
@@ -140,7 +150,7 @@ def _read_gene_effect(root, eligible_ids):
     path = root / "data/external/depmap_effect/CRISPRGeneEffect.csv"
     wanted = set(eligible_ids)
     pieces = []
-    # Bounded matrix chunks
+    # Chunking keeps peak memory lower while preserving the complete genome-wide columns.
     for chunk in pd.read_csv(path, chunksize=64):
         id_col = chunk.columns[0]
         model_ids = _row_id_to_model_ids(root, chunk[id_col])
@@ -212,12 +222,12 @@ def _genome_wide_screen(gene_effect, signature, proliferation):
     return out.sort_values(["fdr_adjusted", "fdr", "p_adjusted", "p"], na_position="last").reset_index(drop=True)
 
 
-def _make_depmap_figures(root, results, summary):
+def _make_depmap_figures(root, results, summary, *, figdir=None):
     try:
         import matplotlib.pyplot as plt
     except Exception:
         return
-    figdir = root / "outputs/v2/figures/stage3"
+    figdir = root / "outputs/v2/figures/stage3" if figdir is None else figdir
     figdir.mkdir(parents=True, exist_ok=True)
     if results.empty:
         return
@@ -255,8 +265,8 @@ def _make_depmap_figures(root, results, summary):
     plt.close(fig)
 
 
-def functional_results(root=PROJECT_ROOT):
-    dest = root / "outputs/v2/stage3"
+def functional_results(root=PROJECT_ROOT, *, dest=None, figdir=None):
+    dest = root / "outputs/v2/stage3" if dest is None else dest
     dest.mkdir(parents=True, exist_ok=True)
     resources = resource_status(root)
     resources.to_csv(dest / "missing_resources.csv", index=False)
@@ -273,7 +283,8 @@ def functional_results(root=PROJECT_ROOT):
     else:
         model = pd.read_csv(root / "data/external/depmap_model/Model.csv")
         breast_ids, tnbc_ids, metadata_fields = _curated_model_sets(model)
-        # Curated TNBC eligibility
+        # Never infer TNBC from ESR1/PGR/ERBB2 expression. If curated TNBC metadata
+        # are too sparse, run a clearly labelled breast-lineage exploratory screen.
         primary_ids = tnbc_ids if len(tnbc_ids) >= 8 else breast_ids
         cohort_label = "curated_TNBC" if len(tnbc_ids) >= 8 else "breast_lineage_exploratory"
         expr, signature, proliferation, cand_avail, cand_missing = _read_expression_predictors(root, primary_ids)
@@ -330,7 +341,7 @@ def functional_results(root=PROJECT_ROOT):
                 "matched_random_signature_control": "not run in this implementation; genome-wide FDR screen retained as the prespecified functional test",
             }
             (dest / "depmap_summary.json").write_text(json.dumps(dep, indent=2), encoding="utf-8")
-            _make_depmap_figures(root, screen, dep)
+            _make_depmap_figures(root, screen, dep, figdir=figdir)
 
     prism = ["prism_response", "prism_models", "prism_treatment"]
     gdsc = ["gdsc_response", "gdsc_models", "gdsc_compounds"]
@@ -352,5 +363,6 @@ def functional_results(root=PROJECT_ROOT):
     return dep, drug, resources
 
 
+# Backward-compatible name so older imports fail safely by doing the real analysis.
 def stopped_results(root=PROJECT_ROOT):
     return functional_results(root)

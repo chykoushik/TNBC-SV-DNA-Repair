@@ -1,3 +1,4 @@
+"""Prespecified models, diagnostics, HC3 and multiplicity handling."""
 import warnings
 import numpy as np
 import pandas as pd
@@ -10,7 +11,7 @@ def bh(pvalues):
     p=np.asarray(pvalues,dtype=float);out=np.full(len(p),np.nan);valid=np.isfinite(p)
     if np.any((p[valid]<0)|(p[valid]>1)):raise ValueError('Invalid P value')
     order=np.argsort(p[valid]);ranked=p[valid][order];adjusted=np.minimum.accumulate((ranked*len(ranked)/np.arange(1,len(ranked)+1))[::-1])[::-1]
-    subset=np.empty(len(ranked));subset[order]=np.minimum(1,adjusted);out[valid]=subset
+    subset=np.empty(len(ranked));subset[order]=np.maximum(ranked,np.minimum(1,adjusted));out[valid]=subset
     return out
 
 def unavailable(outcome,predictor,label,n,reason):

@@ -1,9 +1,10 @@
+"""Frozen expression, published proliferation genes, and source clinical covariates."""
 import numpy as np
 import pandas as pd
 from .config import CANDIDATE_GENES, COMPARISON_GENES
 from .data_loading import load_clinical
 
-# Nielsen 2010 proliferation
+# Nielsen et al. Clin Cancer Res 2010 proliferation index; current symbols.
 PROLIFERATION_GENES=('BIRC5','CCNB1','CDC20','NUF2','CEP55','NDC80','MKI67','PTTG1','RRM2','TYMS','UBE2C')
 PROLIFERATION_SOURCE='https://unclineberger.org/peroulab/wp-content/uploads/sites/1008/2019/06/Nov-1-TAM-series-PAM50-Nielsen-et-al-CCR-2010.pdf'
 assert not set(PROLIFERATION_GENES)&set(CANDIDATE_GENES)
@@ -25,7 +26,7 @@ def load_frozen(root):
     samples=x.columns[3:].tolist()
     matched=base[base.rna_sample_id.notna()]
     if set(samples)!=set(matched.rna_sample_id):raise ValueError('Matrix/frozen predictor sample mismatch')
-    # Explicit patient mapping
+    # Explicit column-to-patient mapping, never matching via positional coincidence.
     sample_to_patient=dict(zip(matched.rna_sample_id,matched.patient_id))
     values=x[samples].astype(float);values.columns=[sample_to_patient[s] for s in samples]
     annotation=x.iloc[:,:3].copy()
@@ -43,8 +44,8 @@ def load_frozen(root):
     base['proliferation']=base.patient_id.map(score)
     return base,expression,z,annotation,missing
 
-def add_clinical(base):
-    clinical=pd.DataFrame(load_clinical())
+def add_clinical(base, path=None):
+    clinical=pd.DataFrame(load_clinical() if path is None else load_clinical(path))
     if clinical.sampleID.duplicated().any():raise ValueError('Clinical sample duplicates need adjudication')
     clinical=clinical.set_index('sampleID')
     for col,source in [('age','age_at_initial_pathologic_diagnosis'),('stage','pathologic_stage'),('PAM50','PAM50Call_RNAseq')]:
@@ -57,6 +58,7 @@ def add_clinical(base):
         return np.nan
     base['stage']=base.stage.map(stage)
     base['PAM50']=base.PAM50.replace({'':np.nan, 'NA':np.nan,'[Not Available]':np.nan})
-    # Incomplete mutation ascertainment
+    # Reduced somatic call tables do not supply a reliable wild-type denominator,
+    # germline status or biallelic loss. No negative status is fabricated.
     base['BRCA1_altered']=np.nan;base['BRCA2_altered']=np.nan
     return base

@@ -1,3 +1,4 @@
+"""Independent publication outcomes only; no expression or predictor input."""
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -11,6 +12,7 @@ SOURCES = {
 OUTCOMES = ('HRD_total','HRD_LOH','LST','TAI','aneuploidy','FGA','LOH_fraction','ploidy','WGD')
 
 def match_record(frame, clinical_id, rna_id):
+    """Match exact RNA aliquot, then primary sample key; reject discordant duplicates."""
     cid=tcga_ids(clinical_id)
     sub=frame[frame['_patient']==cid['patient_id']]
     if len(sub)==0:return None,'no_matching_outcome'
@@ -24,12 +26,13 @@ def match_record(frame, clinical_id, rna_id):
     row['_source_id']=';'.join(sorted(sub['_source_id'].unique()))
     return row,'matched' if len(sub)==1 else 'identical_duplicate_values_collapsed'
 
-def load_outcomes(root, cohort):
+def load_outcomes(root, cohort, *, sources=None):
+    """Return values and source IDs; absent resources stay NaN, never approximated."""
     out=pd.DataFrame(index=cohort.index)
     availability=[];conflicts=[]
     for source,(filename,idcol,mapping) in SOURCES.items():
         known=[root/'data/external'/source/filename,root.parent.parent/'dataset'/filename]
-        paths=[p for p in known if p.is_file()]
+        paths=[p for p in known if p.is_file()] if sources is None else [sources[source]]
         for name in mapping:out[name]=np.nan;out[name+'_sample_id']=''
         if len(paths)!=1:
             availability.append(dict(resource=source,filename=filename,status='missing' if not paths else 'ambiguous_source_paths',path=''))
@@ -45,7 +48,7 @@ def load_outcomes(root, cohort):
             except (ValueError,AttributeError):patients.append('');keys.append('')
         data['_patient']=patients;data['_sample_key']=keys
         if 'WGD' in data:
-            # Curated genome doublings
+            # Curated number of genome doublings, not an inferred ploidy cutoff.
             data['WGD']=data['WGD'].map(lambda x:float(x>=1) if pd.notna(x) and x>=0 and x==int(x) else np.nan)
         for i,row in cohort.iterrows():
             selected,status=match_record(data,row['clinical_sample_id'],row['rna_sample_id'])

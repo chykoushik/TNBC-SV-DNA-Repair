@@ -1,3 +1,4 @@
+"""Stage 2 and core Stage 3; local-only, never rebuilds or writes Stage 1."""
 import json
 import platform
 from importlib.metadata import version
@@ -8,6 +9,7 @@ from .config import PROJECT_ROOT,CANDIDATE_GENES,COMPARISON_GENES
 from .utils import sha256
 from .covariates import load_frozen,add_clinical,PROLIFERATION_GENES,PROLIFERATION_SOURCE
 from .outcomes import load_outcomes,OUTCOMES
+from .gene_fdr import annotate_tcga_gene_results, export_tcga
 from .statistics import fit_model,bh,unavailable
 from .null_models import matched_random,permutation,bootstrap,leave_one_out,SEED
 from .figures_stage2 import render
@@ -26,8 +28,29 @@ def add_fdr(rows):
     for row,value in zip(rows,q):row['fdr']=value
     return rows
 
-def run():
-    root=PROJECT_ROOT;dest=root/'outputs/v2/stage2';dest.mkdir(parents=True,exist_ok=True)
+def fit_gene_models(data):
+    single=[]
+    for g in CANDIDATE_GENES:
+        r=fit_model(data,predictor=g+'_expr_z',label='Exploratory single candidate')[0];r['gene']=g;single.append(r)
+    candidate=single
+    canonical=[]
+    for g in COMPARISON_GENES:
+        single=fit_model(data,predictor=g+'_expr_z',label='Canonical single gene')[0];single['gene']=g;canonical.append(single)
+        full,fullfit,_=fit_model(data,covariates=(g+'_expr_z',),label='Candidate beyond canonical '+g);full['gene']=g
+        if fullfit is not None:
+            reduced_data=data.loc[fullfit.model.data.row_labels]
+            reduced,rf,_=fit_model(reduced_data,predictor=g+'_expr_z',label='Reduced canonical model')
+            if rf is not None:
+                f,p,df=fullfit.compare_f_test(rf);full.update(incremental_r_squared=full['r_squared']-reduced['r_squared'],incremental_f_p=float(p))
+        canonical.append(full)
+    annotate_tcga_gene_results(candidate, canonical)
+    return candidate, canonical
+
+
+def run(paths=None):
+    root = PROJECT_ROOT if paths is None else paths.project_root
+    dest = root/'outputs/v2/stage2' if paths is None else paths.output_root/'tables/tcga'
+    dest.mkdir(parents=True, exist_ok=True)
     frozen=['outputs/v2/cohort/tcga_tnbc_patients.csv','outputs/v2/predictors/candidate_signature.csv',
             'outputs/v2/expression/expression_sample_manifest.csv','outputs/v2/expression/tcga_tnbc_expression.tsv.gz','outputs/v2/predictors/standardization_parameters.json']
     frozen_hashes={p:sha256(root/p) for p in frozen}
@@ -38,7 +61,8 @@ def run():
                   outcome_dichotomization=False,signature_weights='frozen equal weights; no optimization')
     savejson(dest/'prespecified_protocol.json',protocol)
     data,expression,z,annotation,missing_prolif=load_frozen(root)
-    data=add_clinical(data);outcomes,availability,conflicts=load_outcomes(root,data)
+    data = add_clinical(data, None if paths is None else paths.inputs['tcga_clinical'])
+    outcomes,availability,conflicts = load_outcomes(root, data, sources=None if paths is None else paths.inputs)
     data=pd.concat([data,outcomes],axis=1)
     data.to_csv(dest/'analysis_cohort.csv',index=False)
     overlap=[dict(outcome=o,clinical_n=len(data),rna_predictor_n=int(data.candidate_mean_z.notna().sum()),outcome_n=int(data[o].notna().sum()),
@@ -53,30 +77,15 @@ def run():
     pd.DataFrame(diagnostics,columns=['row_index','patient_id','fitted','residual','cooks_distance','leverage','influential']).to_csv(dest/'primary_diagnostics.csv',index=False)
     nested=[('Model 0',()),('Model 1',('age','stage')),('Model 2',('age','stage','purity')),('Model 3',('age','stage','purity','proliferation'))]
     adjusted=[fit_model(data,covariates=c,label=label)[0] for label,c in nested]
-    # Complete-case companions
+    # Same-complete-case M0 companions distinguish attrition from covariate adjustment.
     for label,covs in nested[1:]:
         subset=data.dropna(subset=['HRD_total','candidate_mean_z',*covs])
         adjusted.append(fit_model(subset,label=label+' matched-case M0')[0])
     tables['adjusted']=adjusted
     tables['secondary']=add_fdr([fit_model(data,outcome=o,label='Secondary outcome',binary=o=='WGD')[0] for o in OUTCOMES[1:]])
-    single=[]
-    for g in CANDIDATE_GENES:
-        r=fit_model(data,predictor=g+'_expr_z',label='Exploratory single candidate')[0];r['gene']=g;single.append(r)
-    tables['single']=add_fdr(single)
-    canonical=[]
-    for g in COMPARISON_GENES:
-        single=fit_model(data,predictor=g+'_expr_z',label='Canonical single gene')[0];single['gene']=g;canonical.append(single)
-        full,fullfit,_=fit_model(data,covariates=(g+'_expr_z',),label='Candidate beyond canonical '+g);full['gene']=g
-        if fullfit is not None:
-            reduced_data=data.loc[fullfit.model.data.row_labels]
-            reduced,rf,_=fit_model(reduced_data,predictor=g+'_expr_z',label='Reduced canonical model')
-            if rf is not None:
-                f,p,df=fullfit.compare_f_test(rf);full.update(incremental_r_squared=full['r_squared']-reduced['r_squared'],incremental_f_p=float(p))
-        canonical.append(full)
-    for label in ['Canonical single gene']:
-        add_fdr([r for r in canonical if r['model']==label])
-    add_fdr([r for r in canonical if r['model'].startswith('Candidate beyond')])
-    tables['canonical']=canonical
+    tables['single'], tables['canonical'] = fit_gene_models(data)
+    if paths is not None:
+        export_tcga(dest, tables['single'], tables['canonical'])
     prolif,models['proliferation'],_=fit_model(data,outcome='proliferation',label='Candidate versus proliferation')
     pa=fit_model(data,covariates=('proliferation',),label='HRD adjusted for proliferation')[0]
     tables['proliferation']=[prolif,pa]
@@ -106,7 +115,7 @@ def run():
     if primary['status']=='estimated':
         d=data[['patient_id','candidate_mean_z','HRD_total']].dropna().sort_values('patient_id')
         ids=d.patient_id.tolist();x=d.candidate_mean_z.to_numpy();y=d.HRD_total.to_numpy()
-        # Protein-coding background
+        # Protein coding, unique-symbol background; source annotation remains separate.
         protein=set(annotation.loc[annotation.gene_type=='protein_coding','gene_symbol'])
         keep=[g for g in expression.index if g in protein]
         null,null_summary=matched_random(expression.loc[keep],z.loc[keep],ids,y,x)
@@ -119,7 +128,7 @@ def run():
     null.to_csv(dest/'random_gene_null.csv',index=False)
     savejson(dest/'random_gene_null_summary.json',null_summary);savejson(dest/'permutation_summary.json',perm_summary);savejson(dest/'bootstrap_summary.json',boot_summary)
     covariate_counts={c:int(data[c].notna().sum()) for c in ['age','stage','purity','proliferation','PAM50','BRCA1_altered','BRCA2_altered','FGA']}
-    # Algorithmic evidence
+    # Conservative algorithmic evidence label; no independent-cohort replication claimed.
     classification='WEAK';basis='No local independent HRD outcomes: hypothesis untested, not a demonstrated null association.'
     if primary['status']=='estimated':
         basis='Primary association absent or robustness insufficient.'
@@ -144,15 +153,16 @@ def run():
                  caveats=['BRCA1/2 alteration status cannot be inferred as wild-type from a reduced mutation list',
                           'No independent-cohort replication is tested in this stage','Missing results are not negative results'])
     savejson(dest/'stage2_summary.json',summary)
-    render(root,data,tables,models,null_summary)
-    write_docs(root,summary,prolif)
+    render(root,data,tables,models,null_summary, dest=None if paths is None else paths.output_root/'figures/tcga')
+    write_docs(root,summary,prolif, docs=None if paths is None else paths.output_root/'validation/technical_docs')
     for p,h in frozen_hashes.items():
         if sha256(root/p)!=h:raise RuntimeError('Stage 1 source changed: '+p)
     print(json.dumps(clean(dict(HRD_overlap_n=primary['N'],primary=primary,proliferation=prolif,classification=classification,covariate_counts=covariate_counts)),indent=2))
     return summary
 
-def write_docs(root,s,prolif):
-    docs=root/'docs'
+def write_docs(root,s,prolif, *, docs=None):
+    docs = root/'docs' if docs is None else docs
+    docs.mkdir(parents=True, exist_ok=True)
     methods=f'''# V2 Stage 2 and core Stage 3 methods
 
 Run `python -m src.stage2` from V2. Stage 1 is consumed unchanged: 114 clinically defined TNBC patients, 113 RNA matches, frozen equal-weight candidate predictors and log2(TPM+1) STAR matrix. No Stage 1 reconstruction, source edits or biological downloads occur. Runtime/package provenance and Stage 1 hashes are in the output manifest. Modules separate outcomes, covariates, statistics, null models, figures and orchestration.
@@ -177,7 +187,7 @@ Primary OLS: HRD_total ~ candidate_mean_z, continuous HRD. Report conventional b
 
 Nested M0 unadjusted; M1 age+stage; M2 adds purity; M3 adds proliferation. Models require >=10 complete cases, full-rank design and nonconstant outcome; adjusted models additionally require >=10 cases per estimated parameter including the intercept and stage dummy terms. VIF>5 is flagged, not automatically optimized away. Same-complete-case M0 companions distinguish attrition from adjustment. Missing/unstable models are not evidence of independence.
 
-Secondary continuous outcomes use the same OLS/HC3/Spearman framework. Binary WGD uses logistic regression, with candidate_mean_z scaled by its SD in that model's complete-case cohort; report OR and 95% CI per 1 SD. At least 10 patients in each class are required; convergence/separation warnings block a result. Binary pseudo-R2 is distinct from OLS R2. BH correction covers the actually estimable eight-outcome secondary family, separate from the unadjusted primary hypothesis. Conventional model P is the prespecified FDR input; HC3 is reported separately. Missing tests retain missing q-values, never zero. The nine individual candidate tests form their own BH family. Canonical-gene single tests and 13 candidate-beyond-canonical tests are separate exploratory BH families. No multiplicity-controlled external replication claim is made.
+Secondary continuous outcomes use the same OLS/HC3/Spearman framework. Binary WGD uses logistic regression, with candidate_mean_z scaled by its SD in that model's complete-case cohort; report OR and 95% CI per 1 SD. At least 10 patients in each class are required; convergence/separation warnings block a result. Binary pseudo-R2 is distinct from OLS R2. BH correction covers the actually estimable eight-outcome secondary family, separate from the unadjusted primary hypothesis. Conventional model P is the prespecified FDR input; HC3 is reported separately. Missing tests retain missing q-values, never zero. The nine individual candidate tests form their own BH family. Gene-level families report HC3-based BH as primary and conventional-based BH separately. Canonical-gene single tests and 13 candidate-beyond-canonical tests are separate exploratory BH families. No multiplicity-controlled external replication claim is made.
 
 For each canonical gene, fit a gene-only model and candidate+canonical model on identical complete cases; report candidate coefficient, incremental R2 and partial F-test when feasible. All nine candidate-conditioned models and nine leave-one-gene-out means are exploratory diagnostics of single-gene dependence, not an opportunity to select a new signature. Sensitivities include BRCA exclusion/adjustment when valid, purity, proliferation, FGA, PAM50, basal-only, Cook's distance >4/N exclusion and all prespecified alternative predictors. Report all, not the strongest subset.
 
@@ -214,6 +224,8 @@ All requested output tables were written. Outcome-dependent table rows explicitl
 '''
     (docs/'V2_RESULTS_STAGE2.md').write_text(result,encoding='utf-8')
     if not unavailable:
+        # The same implementation can be rerun after separate acquisition; never
+        # carry the initial missing-outcome narrative into an estimated run.
         result=f'''# V2 Stage 2 results
 
 Classification: **{s['classification']}**. {s['classification_basis']}

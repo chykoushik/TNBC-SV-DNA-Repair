@@ -1,11 +1,13 @@
+"""Vector PDF and 300-dpi PNG; unavailable outcomes are visibly unestimated."""
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import statsmodels.api as sm
 
-def render(root,data,tables,models,null_summary):
-    dest=root/'outputs/v2/figures/stage2';dest.mkdir(parents=True,exist_ok=True)
+def render(root,data,tables,models,null_summary, *, dest=None):
+    dest = root/'outputs/v2/figures/stage2' if dest is None else dest
+    dest.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({'font.family':'DejaVu Sans','font.size':10,'pdf.fonttype':42,'ps.fonttype':42,'axes.spines.top':False,'axes.spines.right':False})
     def save(fig,name):
         fig.tight_layout();fig.savefig(dest/(name+'.pdf'));fig.savefig(dest/(name+'.png'),dpi=300);plt.close(fig)
